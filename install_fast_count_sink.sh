@@ -46,6 +46,20 @@ space = generated_block.sub("", space)
 # Remove the dispatcher entries installed by a previous run. The generated
 # blocks above are marker-delimited; these enum and match entries cannot be.
 sinks = sinks.replace("FastCountSink(helper_ext::FastCountSink), ", "")
+sinks = sinks.replace("CountMinSink(helper_ext::CountMinSink), ", "")
+sinks = sinks.replace(
+    """        } else if unsafe { *e.ptr == item_byte(Tag::Arity(5)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(9)) &&
+            std::slice::from_raw_parts(e.ptr.offset(2), 9) == b\"count-min\" } {
+            ASink::CountMinSink(helper_ext::CountMinSink::new(e))
+""",
+    "",
+)
+for arm in (
+    "                ASink::CountMinSink(s) => { for i in s.request().into_iter() { yield i } }\n",
+    "            ASink::CountMinSink(s) => { s.sink(it, path) }\n",
+    "            ASink::CountMinSink(s) => { s.finalize(it) }\n",
+):
+    sinks = sinks.replace(arm, "")
 sinks = sinks.replace(
     """        } else if unsafe { *e.ptr == item_byte(Tag::Arity(3)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(10)) &&
             std::slice::from_raw_parts(e.ptr.offset(2), 10) == b\"count-fast\" } {
@@ -68,7 +82,7 @@ sinks = sinks.replace(
 
 sinks = sinks.replace(
     "CountSink(CountSink), HashSink(HashSink),",
-    "CountSink(CountSink), FastCountSink(helper_ext::FastCountSink), HashSink(HashSink),",
+    "CountSink(CountSink), FastCountSink(helper_ext::FastCountSink), CountMinSink(helper_ext::CountMinSink), HashSink(HashSink),",
     1,
 )
 
@@ -89,6 +103,9 @@ asink_extension = asink_anchor + """
             unreachable!("only count-fast can skip template rendering");
         }
     }
+    pub(crate) fn saturated(&self) -> bool {
+        matches!(self, ASink::CountMinSink(s) if s.saturated())
+    }
     // MM2-HELPER-FAST-COUNT-END
 """
 sinks = replace_once(sinks, asink_anchor, asink_extension, sinks_path)
@@ -99,21 +116,24 @@ fast_dispatch = """            ASink::CountSink(CountSink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(3)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(10)) &&
             std::slice::from_raw_parts(e.ptr.offset(2), 10) == b\"count-fast\" } {
             ASink::FastCountSink(helper_ext::FastCountSink::new(e))
+        } else if unsafe { *e.ptr == item_byte(Tag::Arity(5)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(9)) &&
+            std::slice::from_raw_parts(e.ptr.offset(2), 9) == b\"count-min\" } {
+            ASink::CountMinSink(helper_ext::CountMinSink::new(e))
         } else if unsafe {"""
 sinks = replace_once(sinks, count_dispatch, fast_dispatch, sinks_path)
 
 for old, new in (
     (
         "                ASink::CountSink(s) => { for i in s.request().into_iter() { yield i } }\n",
-        "                ASink::CountSink(s) => { for i in s.request().into_iter() { yield i } }\n                ASink::FastCountSink(s) => { for i in s.request().into_iter() { yield i } }\n",
+        "                ASink::CountSink(s) => { for i in s.request().into_iter() { yield i } }\n                ASink::FastCountSink(s) => { for i in s.request().into_iter() { yield i } }\n                ASink::CountMinSink(s) => { for i in s.request().into_iter() { yield i } }\n",
     ),
     (
         "            ASink::CountSink(s) => { s.sink(it, path) }\n",
-        "            ASink::CountSink(s) => { s.sink(it, path) }\n            ASink::FastCountSink(s) => { s.sink(it, path) }\n",
+        "            ASink::CountSink(s) => { s.sink(it, path) }\n            ASink::FastCountSink(s) => { s.sink(it, path) }\n            ASink::CountMinSink(s) => { s.sink(it, path) }\n",
     ),
     (
         "            ASink::CountSink(s) => { s.finalize(it) }\n",
-        "            ASink::CountSink(s) => { s.finalize(it) }\n            ASink::FastCountSink(s) => { s.finalize(it) }\n",
+        "            ASink::CountSink(s) => { s.finalize(it) }\n            ASink::FastCountSink(s) => { s.finalize(it) }\n            ASink::CountMinSink(s) => { s.finalize(it) }\n",
     ),
 ):
     sinks = replace_once(sinks, old, new, sinks_path)
@@ -139,6 +159,27 @@ def install_write_skip(match):
 space, write_count = write_pattern.subn(install_write_skip, space)
 if write_count != 2:
     raise SystemExit(f"ERROR: expected two fast-count write loops in {space_path}, found {write_count}")
+
+# Stop the query once every sink of the exec has its answer.
+stop_pattern = re.compile(
+    r"(?P<sink>                        sinks\[i\]\.sink\(std::iter::once\(wz\), &buffer\[\.\.\]\);\n                    \}\n)"
+    r"(?P<ret>                    true\n)"
+)
+
+def install_early_stop(match):
+    return (
+        match.group("sink")
+        + "                    // MM2-HELPER-FAST-COUNT-BEGIN\n"
+        + "                    if !sinks.is_empty() && sinks.iter().all(|s| s.saturated()) {\n"
+        + "                        break 'query false;\n"
+        + "                    }\n"
+        + "                    // MM2-HELPER-FAST-COUNT-END\n"
+        + match.group("ret")
+    )
+
+space, stop_count = stop_pattern.subn(install_early_stop, space)
+if stop_count != 2:
+    raise SystemExit(f"ERROR: expected two early-stop insertion points in {space_path}, found {stop_count}")
 
 sinks_path.write_text(sinks)
 space_path.write_text(space)

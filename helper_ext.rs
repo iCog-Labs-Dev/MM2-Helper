@@ -1066,6 +1066,187 @@ impl Sink for FastCountSink {
     }
 }
 
+// Threshold support counter: answers whether at least N distinct sources match.
+// Wired into MORK's sink dispatcher as `(count-min <N> <output> <result> <source>)`.
+// <result> in <output> becomes `true` or `false`.
+//
+// When <output> has no variable other than <result>, there is exactly one group:
+// the query stops as soon as N distinct sources have been seen, and `false` is
+// written even if nothing matched. Otherwise matches are grouped by output, as
+// with `count`, and the query runs to the end.
+pub(crate) struct CountMinSink {
+    e: Expr,
+    threshold: usize,
+    header: usize,
+    single_output: Option<Vec<u8>>,
+    result_index: Option<u8>,
+    // per output: the distinct sources (a trie, as `count` uses) and their number
+    groups: std::collections::HashMap<Vec<u8>, (pathmap::PathMap<()>, usize)>,
+}
+
+impl CountMinSink {
+    // The result of substituting `true` or `false` for variable `index`.
+    fn render(output: &[u8], index: u8, answer: bool) -> Vec<u8> {
+        let text: &[u8] = if answer { b"true" } else { b"false" };
+        let mut value = vec![item_byte(Tag::SymbolSize(text.len() as _))];
+        value.extend_from_slice(text);
+        let output_expression = Expr { ptr: output.as_ptr().cast_mut() };
+        let value_expression = Expr { ptr: value.as_mut_ptr() };
+        let mut rendered = vec![0_u8; output.len() + value.len()];
+        let mut zipper = ExprZipper::new(Expr { ptr: rendered.as_mut_ptr() });
+        output_expression.substitute_one_de_bruijn(index, value_expression, &mut zipper);
+        rendered.truncate(zipper.loc);
+        rendered
+    }
+
+    // The output of a template whose only variable is the result slot.
+    fn ground_output(e: Expr) -> Option<Vec<u8>> {
+        let mut args = Vec::with_capacity(5);
+        ExprEnv::new(0, e).args(&mut args);
+        assert_eq!(args.len(), 5, "count-min expects (count-min <N> <output> <result> <source>)");
+        let output = unsafe { args[2].subsexpr().span().as_ref().unwrap() };
+        let mut new_vars = 0;
+        let mut i = 0;
+        while i < output.len() {
+            match mork_expr::byte_item(output[i]) {
+                Tag::NewVar => { new_vars += 1; i += 1; }
+                Tag::VarRef(_) => return None,
+                Tag::SymbolSize(size) => i += 1 + size as usize,
+                Tag::Arity(_) => i += 1,
+            }
+        }
+        (new_vars == 1).then(|| output.to_vec())
+    }
+
+    pub(crate) fn saturated(&self) -> bool {
+        self.single_output.is_some()
+            && self.groups.values().next().is_some_and(|(_, seen)| *seen >= self.threshold)
+    }
+}
+
+impl Sink for CountMinSink {
+    fn new(e: Expr) -> Self {
+        let mut ez = ExprZipper::new(e);
+        ez.next();
+        ez.next();
+        let digits = ez.item().err().expect("count-min threshold must be a number");
+        let threshold: usize = std::str::from_utf8(digits)
+            .expect("count-min threshold must be a number")
+            .parse()
+            .expect("count-min threshold must be a number");
+        assert_ne!(threshold, 0, "count-min threshold must be at least 1");
+        Self {
+            e,
+            threshold,
+            header: 1 + 1 + b"count-min".len() + 1 + digits.len(),
+            single_output: Self::ground_output(e),
+            result_index: None,
+            groups: std::collections::HashMap::new(),
+        }
+    }
+
+    fn request(&self) -> impl Iterator<Item = WriteResourceRequest> {
+        let prefix = unsafe {
+            self.e
+                .prefix()
+                .unwrap_or_else(|_| {
+                    let span = self.e.span();
+                    std::slice::from_raw_parts(self.e.ptr, span.len() - 1)
+                })
+                .as_ref()
+                .unwrap()
+        };
+        std::iter::once(WriteResourceRequest::BTM(&prefix[self.header..]))
+    }
+
+    fn sink<'w, 'a, 'k, It: Iterator<Item = WriteResource<'w, 'a, 'k>>>(
+        &mut self,
+        mut it: It,
+        path: &[u8],
+    ) where
+        'a: 'w,
+        'k: 'w,
+    {
+        let WriteResource::BTM(_) = it.next().unwrap() else {
+            unreachable!()
+        };
+        let mut args = Vec::with_capacity(5);
+        ExprEnv::new(0, Expr { ptr: path.as_ptr().cast_mut() }).args(&mut args);
+        let part = |i: usize| unsafe { args[i].subsexpr().span().as_ref().unwrap() };
+
+        match mork_expr::byte_item(part(3)[0]) {
+            Tag::VarRef(index) => self.result_index = Some(index),
+            _ => panic!("count-min <result> must be a variable that appears in <output>"),
+        }
+        // Borrowed lookup first, so an existing group costs no allocation.
+        if !self.groups.contains_key(part(2)) {
+            self.groups.insert(part(2).to_vec(), (pathmap::PathMap::new(), 0));
+        }
+        let (sources, seen) = self.groups.get_mut(part(2)).unwrap();
+        if *seen < self.threshold && sources.insert(part(4), ()).is_none() {
+            *seen += 1;
+        }
+    }
+
+    fn finalize<'w, 'a, 'k, It: Iterator<Item = WriteResource<'w, 'a, 'k>>>(
+        &mut self,
+        mut it: It,
+    ) -> bool
+    where
+        'a: 'w,
+        'k: 'w,
+    {
+        let WriteResource::BTM(wz) = it.next().unwrap() else {
+            unreachable!()
+        };
+        wz.reset();
+
+        let mut results: Vec<Vec<u8>> = match self.result_index {
+            Some(index) => self
+                .groups
+                .iter()
+                .map(|(output, (_, seen))| Self::render(output, index, *seen >= self.threshold))
+                .collect(),
+            None => Vec::new(),
+        };
+        // Nothing matched: only a single ground output is known well enough to report.
+        if results.is_empty() {
+            if let Some(output) = &self.single_output {
+                // The lone NewVar is the result slot; replace it directly.
+                let at = {
+                    let mut i = 0;
+                    loop {
+                        match mork_expr::byte_item(output[i]) {
+                            Tag::NewVar => break i,
+                            Tag::SymbolSize(size) => i += 1 + size as usize,
+                            _ => i += 1,
+                        }
+                    }
+                };
+                let mut out = output[..at].to_vec();
+                out.push(item_byte(Tag::SymbolSize(5)));
+                out.extend_from_slice(b"false");
+                out.extend_from_slice(&output[at + 1..]);
+                results.push(out);
+            }
+        }
+
+        let mut changed = false;
+        for result in results {
+            let prefix = wz.root_prefix_path().len();
+            assert!(
+                result.starts_with(wz.root_prefix_path()),
+                "count-min output does not share its requested write prefix"
+            );
+            wz.move_to_path(&result[prefix..]);
+            changed |= wz.set_val(()).is_none();
+            wz.reset();
+        }
+        self.groups.clear();
+        changed
+    }
+}
+
 pub fn register(scope: &mut EvalScope) {
     scope.add_func("partitions", partitions, FuncType::Pure);
     scope.add_func("is_var", is_var, FuncType::Pure);
