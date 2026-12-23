@@ -71,6 +71,13 @@ KLD usage over two CDF tuples:
 ```
 
 
+## Direct `indices_to_vars` calls
+
+The installer handles both substitution and guard-based unification in MORK.
+Direct conversions create fresh variables independent of the surrounding
+template. Nested conversions keep the default evaluator behavior. Run
+`tests/check-indices-to-vars.sh` to verify repeated labels after installation.
+
 ## Exact support with `count-factorized`
 
 ```metta

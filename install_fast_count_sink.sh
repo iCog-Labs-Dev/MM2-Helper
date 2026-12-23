@@ -245,6 +245,26 @@ if "ie.substitute_one_de_bruijn_at(" in sinks and "helper_ext::pure_result_base(
         sinks_path,
     )
 
+# Guard-based pure evaluation unifies results with the pattern in namespace 0.
+# Fresh variables need a separate namespace even when their indices start at 0.
+if "self.scope.eval(ExprSource::new(call.subsexpr().ptr))" in sinks:
+    direct = "helper_ext::is_direct_indices_to_vars(call.subsexpr())"
+    # Upgrade the earlier local adapter when reinstalling over an existing kernel.
+    sinks = sinks.replace("helper_ext::pure_result_base(call.subsexpr(), 1) == 0", direct)
+    if direct not in sinks:
+        sinks = replace_once(
+            sinks,
+            "let mut result = ExprEnv::with_intro(0, call.v, Expr { ptr: res.as_mut_ptr() });",
+            """let value = Expr { ptr: res.as_mut_ptr() };
+                let mut result = if helper_ext::is_direct_indices_to_vars(call.subsexpr()) {
+                    // Direct conversions introduce fresh variables independent of the template.
+                    ExprEnv::new(1, value)
+                } else {
+                    ExprEnv::with_intro(0, call.v, value)
+                };""",
+            sinks_path,
+        )
+
 function_start = space.index("    pub fn transform_multi_multi_o(")
 query_start = space.index(
     "        let touched = Self::query_multi(&read_copy, pat_expr,",

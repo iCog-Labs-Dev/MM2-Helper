@@ -10,13 +10,17 @@ use std::collections::{HashMap, HashSet};
 /// the template's namespace (including quoted variable references).
 /// Keep that upstream behavior for all other calls. This adapter intentionally
 /// describes a direct call, not conversions nested inside another pure call.
-pub(crate) fn pure_result_base(call: Expr, template_base: u8) -> u8 {
-    let standalone = unsafe {
+pub(crate) fn is_direct_indices_to_vars(call: Expr) -> bool {
+    unsafe {
         *call.ptr == item_byte(Tag::Arity(2))
             && *call.ptr.add(1) == item_byte(Tag::SymbolSize(15))
             && std::slice::from_raw_parts(call.ptr.add(2), 15) == b"indices_to_vars"
-    };
-    if standalone { 0 } else { template_base }
+    }
+}
+
+/// Used by kernels that splice results by substitution.
+pub(crate) fn pure_result_base(call: Expr, template_base: u8) -> u8 {
+    if is_direct_indices_to_vars(call) { 0 } else { template_base }
 }
 
 #[test]
