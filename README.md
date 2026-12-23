@@ -18,6 +18,15 @@ Current helpers included:
   assignments without retaining every matched binding
 - `count-min`, a sink that answers whether at least N distinct matches exist,
   and can stop the query as soon as they do
+- `count-factorized`, an exact grouped counter for ordinary atom-space
+  conjunctions that avoids enumerating their Cartesian result; unsupported
+  query shapes automatically use the streaming matcher
+
+The grouped counter seeks each clause's fixed byte prefix, aggregates private
+variables immediately, and joins the smallest available factor tables first.
+Stored variables that require unification trigger the streaming fallback,
+including variables along an otherwise fixed prefix. Factor tables are local
+to a query; there is no persistent cache of mutable atom-space contents.
 
 Tuple/list helpers such as `length`, `car`, `cdr`, `cons`, and `decons`
 are intentionally not implemented here anymore. They are provided by
@@ -62,6 +71,30 @@ KLD usage over two CDF tuples:
 ```
 
 
+## Direct `indices_to_vars` calls
+
+The installer handles both substitution and guard-based unification in MORK.
+Direct conversions create fresh variables independent of the surrounding
+template. Nested conversions keep the default evaluator behavior. Run
+`tests/check-indices-to-vars.sh` to verify repeated labels after installation.
+
+## Exact support with `count-factorized`
+
+```metta
+(exec 0
+  (, (likes $person $food) (knows $person $friend))
+  (O (count-factorized (support $n) $n)))
+```
+
+For each person, the counter multiplies the number of foods by the number of
+friends and sums those products. It emits `(support 0)` when nothing matches.
+Use one output variable for the count. The output must be independent of
+the query bindings. The optimized path requires a single sink. With multiple
+sinks, the counter counts matches from the streaming matcher.
+
+Run `tests/check-counts.sh` after installation to check all three counters.
+Set `MORK_BIN` to select a particular MORK executable.
+
 ## `count-min`: threshold support check
 
 ```lisp
@@ -104,9 +137,9 @@ Peak memory was about 77 MB for both `count` and the unreached case.
 
 This package applies a small patch to a MORK checkout:
 
-1. Copies `helper_ext.rs` into `kernel/src/helper_ext.rs`
-2. Wires module/import/registration and the helper-owned `count-fast` sink
-   dispatcher into kernel sources
+1. Copies `helper_ext.rs` and `factorized_count.rs` into `kernel/src/`
+2. Wires module/import/registration and the helper-owned `count-fast`, `count-min`, and
+   `count-factorized` sink dispatchers into kernel sources
 3. Builds MORK release binary
 4. Installs a user-level `mork` launcher so the binary can be run without an absolute path
 

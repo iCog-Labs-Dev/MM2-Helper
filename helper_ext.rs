@@ -2,8 +2,44 @@ use eval::{EvalScope, FuncType};
 use eval_ffi::{EvalError, ExprSink, ExprSource, Tag};
 use mork_expr::{item_byte, Expr, ExprEnv, ExprZipper, SourceItem};
 use crate::sinks::{Sink, WriteResource, WriteResourceRequest};
-use pathmap::zipper::{WriteZipperTracked, ZipperAbsolutePath, ZipperMoving, ZipperWriting};
+use pathmap::zipper::{WriteZipperTracked, ZipperAbsolutePath, ZipperMoving, ZipperPath, ZipperWriting};
 use std::collections::{HashMap, HashSet};
+
+/// The direct indices_to_vars result is a standalone expression: its fresh
+/// variable references start at zero. Upstream pure results normally retain
+/// the template's namespace (including quoted variable references).
+/// Keep that upstream behavior for all other calls. This adapter intentionally
+/// describes a direct call, not conversions nested inside another pure call.
+pub(crate) fn is_direct_indices_to_vars(call: Expr) -> bool {
+    unsafe {
+        *call.ptr == item_byte(Tag::Arity(2))
+            && *call.ptr.add(1) == item_byte(Tag::SymbolSize(15))
+            && std::slice::from_raw_parts(call.ptr.add(2), 15) == b"indices_to_vars"
+    }
+}
+
+/// Used by kernels that splice results by substitution.
+pub(crate) fn pure_result_base(call: Expr, template_base: u8) -> u8 {
+    if is_direct_indices_to_vars(call) { 0 } else { template_base }
+}
+
+#[test]
+fn direct_conversion_keeps_repeated_variable_distinct_from_outer_variable() {
+    let b = item_byte;
+    let mut call = vec![b(Tag::Arity(2)), b(Tag::SymbolSize(15))];
+    call.extend_from_slice(b"indices_to_vars");
+    call.push(b(Tag::NewVar));
+    let mut template = [b(Tag::Arity(2)), b(Tag::NewVar), b(Tag::NewVar)];
+    let mut result = [b(Tag::Arity(2)), b(Tag::NewVar), b(Tag::VarRef(0))];
+    let expr = Expr { ptr: template.as_mut_ptr() };
+    let base = pure_result_base(Expr { ptr: call.as_mut_ptr() }, expr.newvars() as u8);
+    let mut out = [0u8; 32];
+    let mut oz = ExprZipper::new(Expr { ptr: out.as_mut_ptr() });
+    expr.substitute_one_de_bruijn_at(1, base, Expr { ptr: result.as_mut_ptr() }, &mut oz);
+    assert_eq!(out[4], b(Tag::VarRef(1)));
+    call[2] = b'x';
+    assert_eq!(pure_result_base(Expr { ptr: call.as_mut_ptr() }, 2), 2);
+}
 
 fn expr_span(e: Expr) -> &'static [u8] {
     unsafe { e.span().as_ref().unwrap() }
@@ -1062,6 +1098,131 @@ impl Sink for FastCountSink {
                 }
             }
             tag => panic!("unsupported count-fast guard: {tag:?}"),
+        }
+    }
+}
+
+// Counts a conjunction through MORK's factorized-count query path. Unlike
+// `count-fast`, this sink always owns an output, including when the count is
+// zero. Its output and guard therefore must not depend on source bindings.
+pub(crate) struct FactorizedCountSink {
+    e: Expr,
+    count: usize,
+    output: Vec<u8>,
+    guard: Vec<u8>,
+}
+
+impl FactorizedCountSink {
+    const HEADER_LEN: usize = 1 + 1 + b"count-factorized".len();
+
+    pub(crate) fn set_count(&mut self, count: usize) {
+        self.count = count;
+    }
+
+    pub(crate) fn skip_rendered_match(&mut self) {
+        self.count = self
+            .count
+            .checked_add(1)
+            .expect("count-factorized overflow");
+    }
+}
+
+impl Sink for FactorizedCountSink {
+    fn new(e: Expr) -> Self {
+        let mut args = Vec::with_capacity(3);
+        ExprEnv::new(0, e).args(&mut args);
+        assert_eq!(args.len(), 3, "count-factorized takes two arguments");
+        let output = unsafe { args[1].subsexpr().span().as_ref().unwrap() }.to_vec();
+        let guard = unsafe { args[2].subsexpr().span().as_ref().unwrap() }.to_vec();
+        Self {
+            e,
+            count: 0,
+            output,
+            guard,
+        }
+    }
+
+    fn request(&self) -> impl Iterator<Item = WriteResourceRequest> {
+        let prefix = unsafe {
+            self.e
+                .prefix()
+                .unwrap_or_else(|_| {
+                    let span = self.e.span();
+                    std::slice::from_raw_parts(self.e.ptr, span.len() - 1)
+                })
+                .as_ref()
+                .unwrap()
+        };
+        std::iter::once(WriteResourceRequest::BTM(
+            &prefix[Self::HEADER_LEN..],
+        ))
+    }
+
+    fn sink<'w, 'a, 'k, It: Iterator<Item = WriteResource<'w, 'a, 'k>>>(
+        &mut self,
+        mut it: It,
+        _path: &[u8],
+    ) where
+        'a: 'w,
+        'k: 'w,
+    {
+        let WriteResource::BTM(_) = it.next().unwrap() else {
+            unreachable!()
+        };
+        self.skip_rendered_match();
+    }
+
+    fn finalize<'w, 'a, 'k, It: Iterator<Item = WriteResource<'w, 'a, 'k>>>(
+        &mut self,
+        mut it: It,
+    ) -> bool
+    where
+        'a: 'w,
+        'k: 'w,
+    {
+        let WriteResource::BTM(wz) = it.next().unwrap() else {
+            unreachable!()
+        };
+        wz.reset();
+
+        let count_string = self.count.to_string();
+        self.count = 0;
+        match mork_expr::byte_item(self.guard[0]) {
+            Tag::NewVar => FastCountSink::write_result(wz, &self.output),
+            Tag::VarRef(_index) => {
+                let mut encoded_count = Vec::with_capacity(1 + count_string.len());
+                encoded_count.push(item_byte(Tag::SymbolSize(count_string.len() as _)));
+                encoded_count.extend_from_slice(count_string.as_bytes());
+
+                let output_expression = Expr {
+                    ptr: self.output.as_ptr().cast_mut(),
+                };
+                let count_expression = Expr {
+                    ptr: encoded_count.as_mut_ptr(),
+                };
+                let mut rendered = vec![0_u8; self.output.len() + encoded_count.len()];
+                let mut zipper = ExprZipper::new(Expr {
+                    ptr: rendered.as_mut_ptr(),
+                });
+                // The raw sink keeps the guard's index from the complete
+                // exec, while this isolated output starts its own variable
+                // scope. The count-factorized contract permits exactly the
+                // locally introduced output variable here.
+                output_expression.substitute_one_de_bruijn(0, count_expression, &mut zipper);
+                rendered.truncate(zipper.loc);
+                FastCountSink::write_result(wz, &rendered)
+            }
+            Tag::SymbolSize(size) => {
+                let size = size as usize;
+                if self.guard.len() == size + 1
+                    && &self.guard[1..] == count_string.as_bytes()
+                {
+                    FastCountSink::write_result(wz, &self.output)
+                } else {
+                    false
+                }
+            }
+            tag => panic!("unsupported count-factorized guard: {tag:?}"),
         }
     }
 }
