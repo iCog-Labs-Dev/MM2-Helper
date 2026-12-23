@@ -5,6 +5,38 @@ use crate::sinks::{Sink, WriteResource, WriteResourceRequest};
 use pathmap::zipper::{WriteZipperTracked, ZipperAbsolutePath, ZipperMoving, ZipperWriting};
 use std::collections::{HashMap, HashSet};
 
+/// The direct indices_to_vars result is a standalone expression: its fresh
+/// variable references start at zero. Upstream pure results normally retain
+/// the template's namespace (including quoted variable references).
+/// Keep that upstream behavior for all other calls. This adapter intentionally
+/// describes a direct call, not conversions nested inside another pure call.
+pub(crate) fn pure_result_base(call: Expr, template_base: u8) -> u8 {
+    let standalone = unsafe {
+        *call.ptr == item_byte(Tag::Arity(2))
+            && *call.ptr.add(1) == item_byte(Tag::SymbolSize(15))
+            && std::slice::from_raw_parts(call.ptr.add(2), 15) == b"indices_to_vars"
+    };
+    if standalone { 0 } else { template_base }
+}
+
+#[test]
+fn direct_conversion_keeps_repeated_variable_distinct_from_outer_variable() {
+    let b = item_byte;
+    let mut call = vec![b(Tag::Arity(2)), b(Tag::SymbolSize(15))];
+    call.extend_from_slice(b"indices_to_vars");
+    call.push(b(Tag::NewVar));
+    let mut template = [b(Tag::Arity(2)), b(Tag::NewVar), b(Tag::NewVar)];
+    let mut result = [b(Tag::Arity(2)), b(Tag::NewVar), b(Tag::VarRef(0))];
+    let expr = Expr { ptr: template.as_mut_ptr() };
+    let base = pure_result_base(Expr { ptr: call.as_mut_ptr() }, expr.newvars() as u8);
+    let mut out = [0u8; 32];
+    let mut oz = ExprZipper::new(Expr { ptr: out.as_mut_ptr() });
+    expr.substitute_one_de_bruijn_at(1, base, Expr { ptr: result.as_mut_ptr() }, &mut oz);
+    assert_eq!(out[4], b(Tag::VarRef(1)));
+    call[2] = b'x';
+    assert_eq!(pure_result_base(Expr { ptr: call.as_mut_ptr() }, 2), 2);
+}
+
 fn expr_span(e: Expr) -> &'static [u8] {
     unsafe { e.span().as_ref().unwrap() }
 }

@@ -181,6 +181,17 @@ space, stop_count = stop_pattern.subn(install_early_stop, space)
 if stop_count != 2:
     raise SystemExit(f"ERROR: expected two early-stop insertion points in {space_path}, found {stop_count}")
 
+# Direct indices_to_vars results introduce their own variable namespace.
+# Older kernels already substitute at zero and need no adjustment.
+if "ie.substitute_one_de_bruijn_at(" in sinks and "helper_ext::pure_result_base(" not in sinks:
+    sinks = replace_once(
+        sinks,
+        "let base = ie.newvars() as u8;",
+        "let call = Expr { ptr: p[clen..].as_ptr().cast_mut() };\n"
+        "                        let base = helper_ext::pure_result_base(call, ie.newvars() as u8);",
+        sinks_path,
+    )
+
 sinks_path.write_text(sinks)
 space_path.write_text(space)
 PY
